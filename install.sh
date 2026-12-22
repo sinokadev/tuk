@@ -9,10 +9,14 @@ else
     CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/tuk"
 fi
 
-mkdir -p "$INSTALL_DIR" "$CONFIG_DIR"
+mkdir -p "$INSTALL_DIR" "$CONFIG_DIR" .tuk
 
-cc -O2 src/tuk.c -o "$INSTALL_DIR/tuk"
-cc -O2 src/main.c -o "$INSTALL_DIR/tuk-build"
+cc -O2 bootstrap.c -o .tuk/bootstrap
+./.tuk/bootstrap
+rm -f .tuk/bootstrap
+
+cp .tuk/build/tuk "$INSTALL_DIR/tuk"
+cp .tuk/build/tuk-build "$INSTALL_DIR/tuk-build"
 chmod 755 "$INSTALL_DIR/tuk" "$INSTALL_DIR/tuk-build"
 echo "Installed tuk and tuk-build to $INSTALL_DIR"
 

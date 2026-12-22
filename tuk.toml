@@ -10,4 +10,4 @@ entry = "src/tuk.c"
 
 [project.targets.tuk-build]
 type = "bin"
-entry = "src/main.c"
+sources = ["src/main.c", "src/package.c"]
