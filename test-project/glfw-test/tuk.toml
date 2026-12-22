@@ -10,3 +10,4 @@ dependencies = [
 [project.targets.glfw-test]
 type = "bin"
 entry = "src/main.cpp"
+links = ["GL"]
