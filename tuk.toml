@@ -1,0 +1,9 @@
+[project]
+name = "tuk"
+version = "0.1.0"
+cpp = 20
+default_target = "tuk"
+
+[project.targets.tuk]
+type = "bin"
+entry = "src/main.cpp"

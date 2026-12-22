@@ -11,18 +11,10 @@ fi
 
 mkdir -p "$INSTALL_DIR" "$CONFIG_DIR"
 
-if [ ! -f "./tuk" ] && [ -f "./tuk.c" ]; then
-    cc -O2 tuk.c -o ./tuk
-fi
-
-if [ ! -f "./tuk" ]; then
-    echo "Error: tuk binary not found" >&2
-    exit 1
-fi
-
-cp ./tuk "$INSTALL_DIR/tuk"
-chmod 755 "$INSTALL_DIR/tuk"
-echo "Installed binary to $INSTALL_DIR/tuk"
+cc -O2 src/tuk.c -o "$INSTALL_DIR/tuk"
+cc -O2 src/main.c -o "$INSTALL_DIR/tuk-build"
+chmod 755 "$INSTALL_DIR/tuk" "$INSTALL_DIR/tuk-build"
+echo "Installed tuk and tuk-build to $INSTALL_DIR"
 
 if [ ! -f "$CONFIG_DIR/tuk.toml" ]; then
     cat > "$CONFIG_DIR/tuk.toml" <<'EOF'
