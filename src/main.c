@@ -19,7 +19,13 @@
 #define MAX_TARGETS 32
 #define MAX_ITEMS 64
 #define MAX_DEPS 64
+#define MAX_VARS 64
 #define MAX_BUF 4096
+
+typedef struct {
+    char key[128];
+    char val[512];
+} CMakeVar;
 
 typedef struct {
     char name[128];
@@ -39,6 +45,12 @@ typedef struct {
     char default_target[128];
     char deps[MAX_DEPS][512];
     int dep_count;
+    char find_packages[MAX_ITEMS][256];
+    int find_package_count;
+    char subdirs[MAX_ITEMS][256];
+    int subdir_count;
+    CMakeVar cmake_vars[MAX_VARS];
+    int cmake_var_count;
     Target targets[MAX_TARGETS];
     int target_count;
 } Project;
@@ -105,6 +117,27 @@ static void parse_dep_array(char *val, char out[][512], int *count) {
     }
 }
 
+static void sanitize_name(const char *in, char *out, size_t size) {
+    size_t i = 0;
+    for (; in[i] && i + 1 < size; i++) {
+        char c = in[i];
+        out[i] = (c == '/' || c == '\\' || c == ' ' || c == '.') ? '_' : c;
+    }
+    out[i] = '\0';
+}
+
+static void replace_source_dir(const char *val, const char *root, char *out, size_t size) {
+    const char *needle = "${CMAKE_CURRENT_SOURCE_DIR}";
+    const char *pos = strstr(val, needle);
+    if (!pos) {
+        snprintf(out, size, "%s", val);
+        return;
+    }
+    size_t prefix = (size_t)(pos - val);
+    size_t nlen = strlen(needle);
+    snprintf(out, size, "%.*s%s%s", (int)prefix, val, root, pos + nlen);
+}
+
 static Target *get_or_add_target(Project *proj, const char *name) {
     for (int i = 0; i < proj->target_count; i++) {
         if (strcmp(proj->targets[i].name, name) == 0) return &proj->targets[i];
@@ -129,26 +162,50 @@ static int parse_tuk_toml(const char *path, Project *proj) {
     }
 
     char line[2048];
+    /* section: 0=none, 1=[project], 2=[project.targets.*], 3=[project.cmake_vars] */
     int section = 0;
-    int in_deps = 0;
+    /* array_mode: 0=none, 1=dependencies, 2=find_packages, 3=subdirectories */
+    int array_mode = 0;
     Target *cur = NULL;
 
     while (fgets(line, sizeof(line), f)) {
         char *comment = strchr(line, '#');
-        if (comment && !in_deps) *comment = '\0';
+        if (comment && array_mode == 0) *comment = '\0';
         trim(line);
         if (line[0] == '\0') continue;
 
-        if (in_deps) {
+        if (array_mode != 0) {
             if (strchr(line, ']')) {
-                in_deps = 0;
                 char *end = strchr(line, ']');
                 *end = '\0';
+                int finished_mode = array_mode;
+                array_mode = 0;
+                char *tok = strtok(line, ",");
+                while (tok) {
+                    unquote(tok);
+                    if (tok[0]) {
+                        if (finished_mode == 1 && proj->dep_count < MAX_DEPS)
+                            strncpy(proj->deps[proj->dep_count++], tok, 511);
+                        else if (finished_mode == 2 && proj->find_package_count < MAX_ITEMS)
+                            strncpy(proj->find_packages[proj->find_package_count++], tok, 255);
+                        else if (finished_mode == 3 && proj->subdir_count < MAX_ITEMS)
+                            strncpy(proj->subdirs[proj->subdir_count++], tok, 255);
+                    }
+                    tok = strtok(NULL, ",");
+                }
+                continue;
             }
             char *tok = strtok(line, ",");
-            while (tok && proj->dep_count < MAX_DEPS) {
+            while (tok) {
                 unquote(tok);
-                if (tok[0]) strncpy(proj->deps[proj->dep_count++], tok, 511);
+                if (tok[0]) {
+                    if (array_mode == 1 && proj->dep_count < MAX_DEPS)
+                        strncpy(proj->deps[proj->dep_count++], tok, 511);
+                    else if (array_mode == 2 && proj->find_package_count < MAX_ITEMS)
+                        strncpy(proj->find_packages[proj->find_package_count++], tok, 255);
+                    else if (array_mode == 3 && proj->subdir_count < MAX_ITEMS)
+                        strncpy(proj->subdirs[proj->subdir_count++], tok, 255);
+                }
                 tok = strtok(NULL, ",");
             }
             continue;
@@ -161,6 +218,9 @@ static int parse_tuk_toml(const char *path, Project *proj) {
             const char *sec = line + 1;
             if (strcmp(sec, "project") == 0) {
                 section = 1;
+                cur = NULL;
+            } else if (strcmp(sec, "project.cmake_vars") == 0) {
+                section = 3;
                 cur = NULL;
             } else if (strncmp(sec, "project.targets.", 16) == 0) {
                 section = 2;
@@ -185,11 +245,35 @@ static int parse_tuk_toml(const char *path, Project *proj) {
                 if (strchr(v, ']')) {
                     parse_dep_array(v, proj->deps, &proj->dep_count);
                 } else {
-                    in_deps = 1;
+                    array_mode = 1;
                     char *tok = strtok(v + 1, ",");
                     while (tok && proj->dep_count < MAX_DEPS) {
                         unquote(tok);
                         if (tok[0]) strncpy(proj->deps[proj->dep_count++], tok, 511);
+                        tok = strtok(NULL, ",");
+                    }
+                }
+            } else if (strcmp(k, "find_packages") == 0 && v[0] == '[') {
+                if (strchr(v, ']')) {
+                    parse_array(v, proj->find_packages, &proj->find_package_count);
+                } else {
+                    array_mode = 2;
+                    char *tok = strtok(v + 1, ",");
+                    while (tok && proj->find_package_count < MAX_ITEMS) {
+                        unquote(tok);
+                        if (tok[0]) strncpy(proj->find_packages[proj->find_package_count++], tok, 255);
+                        tok = strtok(NULL, ",");
+                    }
+                }
+            } else if (strcmp(k, "subdirectories") == 0 && v[0] == '[') {
+                if (strchr(v, ']')) {
+                    parse_array(v, proj->subdirs, &proj->subdir_count);
+                } else {
+                    array_mode = 3;
+                    char *tok = strtok(v + 1, ",");
+                    while (tok && proj->subdir_count < MAX_ITEMS) {
+                        unquote(tok);
+                        if (tok[0]) strncpy(proj->subdirs[proj->subdir_count++], tok, 255);
                         tok = strtok(NULL, ",");
                     }
                 }
@@ -212,6 +296,13 @@ static int parse_tuk_toml(const char *path, Project *proj) {
                 parse_array(v, cur->includes, &cur->include_count);
             } else if (strcmp(k, "links") == 0) {
                 parse_array(v, cur->links, &cur->link_count);
+            }
+        } else if (section == 3) {
+            unquote(v);
+            if (proj->cmake_var_count < MAX_VARS) {
+                CMakeVar *cv = &proj->cmake_vars[proj->cmake_var_count++];
+                strncpy(cv->key, k, sizeof(cv->key) - 1);
+                strncpy(cv->val, v, sizeof(cv->val) - 1);
             }
         }
     }
@@ -243,7 +334,6 @@ static int add_dep_to_toml(const char *path, const char *dep_spec) {
         check[sizeof(check) - 1] = '\0';
         trim(check);
 
-        /* 여러 줄 dependencies 배열 안에서 ']' 를 만나면 그 앞에 삽입 */
         if (in_deps) {
             char *close_br = strchr(line, ']');
             if (close_br) {
@@ -258,7 +348,6 @@ static int add_dep_to_toml(const char *path, const char *dep_spec) {
             continue;
         }
 
-        /* 섹션 헤더 전환 감지 */
         if (check[0] == '[') {
             if (in_project && !inserted) {
                 fprintf(out, "dependencies = [\n    \"%s\",\n]\n\n", dep_spec);
@@ -269,7 +358,6 @@ static int add_dep_to_toml(const char *path, const char *dep_spec) {
             continue;
         }
 
-        /* [project] 안의 dependencies = [...] 처리 */
         if (in_project && !inserted && strncmp(check, "dependencies", 12) == 0) {
             const char *after = check + 12;
             while (*after == ' ' || *after == '\t') after++;
@@ -279,7 +367,6 @@ static int add_dep_to_toml(const char *path, const char *dep_spec) {
                 if (*after == '[') {
                     char *close_br = strrchr(line, ']');
                     if (close_br) {
-                        /* 한 줄 배열인 경우 */
                         char inner[2048];
                         char *open_br = strchr(line, '[');
                         size_t inner_len = (size_t)(close_br - open_br - 1);
@@ -298,7 +385,6 @@ static int add_dep_to_toml(const char *path, const char *dep_spec) {
                         inserted = 1;
                         continue;
                     } else {
-                        /* 여러 줄 배열 시작 */
                         in_deps = 1;
                         fputs(line, out);
                         continue;
@@ -414,11 +500,47 @@ static int generate_cmake(const Project *proj) {
         return -1;
     }
 
-    fprintf(f, "cmake_minimum_required(VERSION 3.16)\n");
+    fprintf(f, "cmake_minimum_required(VERSION 3.20)\n");
     fprintf(f, "project(%s LANGUAGES C CXX)\n", proj->name);
     fprintf(f, "set(CMAKE_CXX_STANDARD %d)\n", proj->cpp);
     fprintf(f, "set(CMAKE_CXX_STANDARD_REQUIRED ON)\n\n");
 
+    /* 1. [project.cmake_vars] */
+    if (proj->cmake_var_count > 0) {
+        for (int i = 0; i < proj->cmake_var_count; i++) {
+            const CMakeVar *cv = &proj->cmake_vars[i];
+            if (strcmp(cv->val, "ON") == 0 || strcmp(cv->val, "OFF") == 0) {
+                fprintf(f, "set(%s %s CACHE BOOL \"\" FORCE)\n", cv->key, cv->val);
+            } else {
+                char resolved_val[MAX_BUF];
+                replace_source_dir(cv->val, root, resolved_val, sizeof(resolved_val));
+                const char *type = strstr(cv->val, "${CMAKE_CURRENT_SOURCE_DIR}") ? "PATH" : "STRING";
+                fprintf(f, "set(%s \"%s\" CACHE %s \"\" FORCE)\n", cv->key, resolved_val, type);
+            }
+        }
+        fprintf(f, "\n");
+    }
+
+    /* 2. find_packages */
+    if (proj->find_package_count > 0) {
+        for (int i = 0; i < proj->find_package_count; i++) {
+            fprintf(f, "find_package(%s REQUIRED)\n", proj->find_packages[i]);
+        }
+        fprintf(f, "\n");
+    }
+
+    /* 3. local subdirectories */
+    if (proj->subdir_count > 0) {
+        for (int i = 0; i < proj->subdir_count; i++) {
+            char safe_name[256];
+            sanitize_name(proj->subdirs[i], safe_name, sizeof(safe_name));
+            fprintf(f, "add_subdirectory(\"%s/%s\" \"${CMAKE_BINARY_DIR}/subdirs/%s\")\n",
+                root, proj->subdirs[i], safe_name);
+        }
+        fprintf(f, "\n");
+    }
+
+    /* 4. fetched git dependencies */
     for (int i = 0; i < resolved_count; i++) {
         char cmake_path[MAX_BUF];
         snprintf(cmake_path, sizeof(cmake_path), "%s/CMakeLists.txt", resolved_deps[i].path);
@@ -429,6 +551,7 @@ static int generate_cmake(const Project *proj) {
     }
     if (resolved_count > 0) fprintf(f, "\n");
 
+    /* 5. targets */
     for (int i = 0; i < proj->target_count; i++) {
         const Target *t = &proj->targets[i];
         int is_lib = (strcmp(t->type, "lib") == 0);
