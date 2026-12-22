@@ -29,6 +29,8 @@ typedef struct {
     int source_count;
     char includes[MAX_ITEMS][256];
     int include_count;
+    char links[MAX_ITEMS][256];
+    int link_count;
 } Target;
 
 typedef struct {
@@ -208,11 +210,120 @@ static int parse_tuk_toml(const char *path, Project *proj) {
                 parse_array(v, cur->sources, &cur->source_count);
             } else if (strcmp(k, "include") == 0) {
                 parse_array(v, cur->includes, &cur->include_count);
+            } else if (strcmp(k, "links") == 0) {
+                parse_array(v, cur->links, &cur->link_count);
             }
         }
     }
 
     fclose(f);
+    return 0;
+}
+
+static int add_dep_to_toml(const char *path, const char *dep_spec) {
+    FILE *in = fopen(path, "r");
+    if (!in) return -1;
+
+    char tmp_path[MAX_BUF];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+    FILE *out = fopen(tmp_path, "w");
+    if (!out) {
+        fclose(in);
+        return -1;
+    }
+
+    char line[2048];
+    int in_project = 0;
+    int in_deps = 0;
+    int inserted = 0;
+
+    while (fgets(line, sizeof(line), in)) {
+        char check[2048];
+        strncpy(check, line, sizeof(check) - 1);
+        check[sizeof(check) - 1] = '\0';
+        trim(check);
+
+        /* 여러 줄 dependencies 배열 안에서 ']' 를 만나면 그 앞에 삽입 */
+        if (in_deps) {
+            char *close_br = strchr(line, ']');
+            if (close_br) {
+                *close_br = '\0';
+                fputs(line, out);
+                fprintf(out, "    \"%s\",\n]%s", dep_spec, close_br + 1);
+                in_deps = 0;
+                inserted = 1;
+                continue;
+            }
+            fputs(line, out);
+            continue;
+        }
+
+        /* 섹션 헤더 전환 감지 */
+        if (check[0] == '[') {
+            if (in_project && !inserted) {
+                fprintf(out, "dependencies = [\n    \"%s\",\n]\n\n", dep_spec);
+                inserted = 1;
+            }
+            in_project = (strcmp(check, "[project]") == 0);
+            fputs(line, out);
+            continue;
+        }
+
+        /* [project] 안의 dependencies = [...] 처리 */
+        if (in_project && !inserted && strncmp(check, "dependencies", 12) == 0) {
+            const char *after = check + 12;
+            while (*after == ' ' || *after == '\t') after++;
+            if (*after == '=') {
+                after++;
+                while (*after == ' ' || *after == '\t') after++;
+                if (*after == '[') {
+                    char *close_br = strrchr(line, ']');
+                    if (close_br) {
+                        /* 한 줄 배열인 경우 */
+                        char inner[2048];
+                        char *open_br = strchr(line, '[');
+                        size_t inner_len = (size_t)(close_br - open_br - 1);
+                        if (inner_len >= sizeof(inner)) inner_len = sizeof(inner) - 1;
+                        memcpy(inner, open_br + 1, inner_len);
+                        inner[inner_len] = '\0';
+                        trim(inner);
+
+                        if (inner[0] == '\0') {
+                            fprintf(out, "dependencies = [\n    \"%s\",\n]\n", dep_spec);
+                        } else {
+                            size_t ilen = strlen(inner);
+                            if (inner[ilen - 1] == ',') inner[ilen - 1] = '\0';
+                            fprintf(out, "dependencies = [\n    %s,\n    \"%s\",\n]\n", inner, dep_spec);
+                        }
+                        inserted = 1;
+                        continue;
+                    } else {
+                        /* 여러 줄 배열 시작 */
+                        in_deps = 1;
+                        fputs(line, out);
+                        continue;
+                    }
+                }
+            }
+        }
+
+        fputs(line, out);
+    }
+
+    if (in_project && !inserted) {
+        fprintf(out, "\ndependencies = [\n    \"%s\",\n]\n", dep_spec);
+    }
+
+    fclose(in);
+    fclose(out);
+
+#ifdef _WIN32
+    remove(path);
+#endif
+    if (rename(tmp_path, path) != 0) {
+        remove(tmp_path);
+        return -1;
+    }
     return 0;
 }
 
@@ -343,15 +454,16 @@ static int generate_cmake(const Project *proj) {
             fprintf(f, ")\n");
         }
 
-        if (!is_lib && resolved_count > 0) {
+        if (!is_lib && (resolved_count > 0 || t->link_count > 0)) {
             fprintf(f, "target_link_libraries(%s PRIVATE", t->name);
             for (int j = 0; j < resolved_count; j++) {
                 fprintf(f, " %s", resolved_deps[j].name);
             }
+            for (int j = 0; j < t->link_count; j++) {
+                fprintf(f, " %s", t->links[j]);
+            }
             fprintf(f, ")\n");
         }
-
-
         fprintf(f, "\n");
     }
 
@@ -394,45 +506,51 @@ static int cmd_init(int argc, char **argv) {
     mkdir_p(path);
 
     snprintf(path, sizeof(path), "%s/src/main.cpp", dir);
-    FILE *main_f = fopen(path, "wx");
-    if (main_f) {
-        fprintf(main_f,
-            "#include <iostream>\n\n"
-            "int main() {\n"
-            "    std::cout << \"Hello, %s!\" << std::endl;\n"
-            "    return 0;\n"
-            "}\n",
-            name
-        );
-        fclose(main_f);
+    if (!file_exists(path)) {
+        FILE *main_f = fopen(path, "w");
+        if (main_f) {
+            fprintf(main_f,
+                "#include <iostream>\n\n"
+                "int main() {\n"
+                "    std::cout << \"Hello, %s!\" << std::endl;\n"
+                "    return 0;\n"
+                "}\n",
+                name
+            );
+            fclose(main_f);
+        }
     }
 
     snprintf(path, sizeof(path), "%s/tuk.toml", dir);
-    FILE *toml_f = fopen(path, "wx");
-    if (toml_f) {
-        fprintf(toml_f,
-            "[project]\n"
-            "name = \"%s\"\n"
-            "version = \"0.1.0\"\n"
-            "cpp = 20\n"
-            "default_target = \"%s\"\n"
-            "dependencies = []\n\n"
-            "[project.targets.%s]\n"
-            "type = \"bin\"\n"
-            "entry = \"src/main.cpp\"\n",
-            name, name, name
-        );
-        fclose(toml_f);
+    if (!file_exists(path)) {
+        FILE *toml_f = fopen(path, "w");
+        if (toml_f) {
+            fprintf(toml_f,
+                "[project]\n"
+                "name = \"%s\"\n"
+                "version = \"0.1.0\"\n"
+                "cpp = 20\n"
+                "default_target = \"%s\"\n"
+                "dependencies = []\n\n"
+                "[project.targets.%s]\n"
+                "type = \"bin\"\n"
+                "entry = \"src/main.cpp\"\n",
+                name, name, name
+            );
+            fclose(toml_f);
+        }
     }
 
     snprintf(path, sizeof(path), "%s/.gitignore", dir);
-    FILE *gitignore_f = fopen(path, "wx");
-    if (gitignore_f) {
-        fprintf(gitignore_f,
-            "# auto generated from tuk\n"
-            ".tuk/\n"
-        );
-        fclose(gitignore_f);
+    if (!file_exists(path)) {
+        FILE *gitignore_f = fopen(path, "w");
+        if (gitignore_f) {
+            fprintf(gitignore_f,
+                "# auto generated from tuk\n"
+                ".tuk/\n"
+            );
+            fclose(gitignore_f);
+        }
     }
 
     printf("Initialized project '%s'\n", name);
@@ -458,6 +576,27 @@ static int cmd_add(int argc, char **argv) {
 
     Project proj;
     if (parse_tuk_toml("tuk.toml", &proj) != 0) return 1;
+
+    int already_in_toml = 0;
+    for (int i = 0; i < proj.dep_count; i++) {
+        if (strcmp(proj.deps[i], argv[0]) == 0) {
+            already_in_toml = 1;
+            break;
+        }
+    }
+
+    if (!already_in_toml) {
+        if (add_dep_to_toml("tuk.toml", argv[0]) != 0) {
+            fprintf(stderr, "Error: failed to update tuk.toml\n");
+            return 1;
+        }
+        printf("Added \"%s\" to tuk.toml\n", argv[0]);
+    } else {
+        printf("\"%s\" is already in tuk.toml\n", argv[0]);
+    }
+
+    resolved_count = 0;
+    visiting_count = 0;
     if (resolve_deps(&proj) != 0) return 1;
 
     if (!is_resolved(spec.name) && resolved_count < MAX_DEPS) {
@@ -470,7 +609,6 @@ static int cmd_add(int argc, char **argv) {
     write_lock();
 
     printf("Fetched %s -> %s\n", spec.name, pkg_path);
-    printf("Add \"%s\" to [project].dependencies in tuk.toml\n", argv[0]);
     return 0;
 }
 
