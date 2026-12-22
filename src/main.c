@@ -1,3 +1,5 @@
+#include "package.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,6 +18,7 @@
 
 #define MAX_TARGETS 32
 #define MAX_ITEMS 64
+#define MAX_DEPS 64
 #define MAX_BUF 4096
 
 typedef struct {
@@ -32,9 +35,23 @@ typedef struct {
     char name[128];
     int cpp;
     char default_target[128];
+    char deps[MAX_DEPS][512];
+    int dep_count;
     Target targets[MAX_TARGETS];
     int target_count;
 } Project;
+
+typedef struct {
+    char name[128];
+    char path[MAX_BUF];
+    char commit[64];
+} ResolvedDep;
+
+static ResolvedDep resolved_deps[MAX_DEPS];
+static int resolved_count = 0;
+
+static char visiting[MAX_DEPS][128];
+static int visiting_count = 0;
 
 static void trim(char *s) {
     char *start = s;
@@ -55,6 +72,11 @@ static void unquote(char *s) {
     }
 }
 
+static int file_exists(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0 && !(st.st_mode & S_IFDIR);
+}
+
 static void parse_array(char *val, char out[][256], int *count) {
     if (val[0] != '[') return;
     val++;
@@ -64,6 +86,19 @@ static void parse_array(char *val, char out[][256], int *count) {
     while (tok && *count < MAX_ITEMS) {
         unquote(tok);
         if (tok[0]) strncpy(out[(*count)++], tok, 255);
+        tok = strtok(NULL, ",");
+    }
+}
+
+static void parse_dep_array(char *val, char out[][512], int *count) {
+    if (val[0] != '[') return;
+    val++;
+    char *end = strrchr(val, ']');
+    if (end) *end = '\0';
+    char *tok = strtok(val, ",");
+    while (tok && *count < MAX_DEPS) {
+        unquote(tok);
+        if (tok[0]) strncpy(out[(*count)++], tok, 511);
         tok = strtok(NULL, ",");
     }
 }
@@ -93,13 +128,29 @@ static int parse_tuk_toml(const char *path, Project *proj) {
 
     char line[2048];
     int section = 0;
+    int in_deps = 0;
     Target *cur = NULL;
 
     while (fgets(line, sizeof(line), f)) {
         char *comment = strchr(line, '#');
-        if (comment) *comment = '\0';
+        if (comment && !in_deps) *comment = '\0';
         trim(line);
         if (line[0] == '\0') continue;
+
+        if (in_deps) {
+            if (strchr(line, ']')) {
+                in_deps = 0;
+                char *end = strchr(line, ']');
+                *end = '\0';
+            }
+            char *tok = strtok(line, ",");
+            while (tok && proj->dep_count < MAX_DEPS) {
+                unquote(tok);
+                if (tok[0]) strncpy(proj->deps[proj->dep_count++], tok, 511);
+                tok = strtok(NULL, ",");
+            }
+            continue;
+        }
 
         if (line[0] == '[') {
             char *end = strchr(line, ']');
@@ -128,10 +179,24 @@ static int parse_tuk_toml(const char *path, Project *proj) {
         trim(v);
 
         if (section == 1) {
-            unquote(v);
-            if (strcmp(k, "name") == 0) strncpy(proj->name, v, sizeof(proj->name) - 1);
-            else if (strcmp(k, "cpp") == 0) proj->cpp = atoi(v);
-            else if (strcmp(k, "default_target") == 0) strncpy(proj->default_target, v, sizeof(proj->default_target) - 1);
+            if (strcmp(k, "dependencies") == 0 && v[0] == '[') {
+                if (strchr(v, ']')) {
+                    parse_dep_array(v, proj->deps, &proj->dep_count);
+                } else {
+                    in_deps = 1;
+                    char *tok = strtok(v + 1, ",");
+                    while (tok && proj->dep_count < MAX_DEPS) {
+                        unquote(tok);
+                        if (tok[0]) strncpy(proj->deps[proj->dep_count++], tok, 511);
+                        tok = strtok(NULL, ",");
+                    }
+                }
+            } else {
+                unquote(v);
+                if (strcmp(k, "name") == 0) strncpy(proj->name, v, sizeof(proj->name) - 1);
+                else if (strcmp(k, "cpp") == 0) proj->cpp = atoi(v);
+                else if (strcmp(k, "default_target") == 0) strncpy(proj->default_target, v, sizeof(proj->default_target) - 1);
+            }
         } else if (section == 2 && cur) {
             if (strcmp(k, "type") == 0) {
                 unquote(v);
@@ -151,6 +216,82 @@ static int parse_tuk_toml(const char *path, Project *proj) {
     return 0;
 }
 
+static int is_visiting(const char *name) {
+    for (int i = 0; i < visiting_count; i++) {
+        if (strcmp(visiting[i], name) == 0) return 1;
+    }
+    return 0;
+}
+
+static int is_resolved(const char *name) {
+    for (int i = 0; i < resolved_count; i++) {
+        if (strcmp(resolved_deps[i].name, name) == 0) return 1;
+    }
+    return 0;
+}
+
+static int resolve_deps(const Project *proj) {
+    for (int i = 0; i < proj->dep_count; i++) {
+        PackageSpec spec;
+        if (parse_dep_spec(proj->deps[i], &spec) != 0) {
+            fprintf(stderr, "Error: invalid dependency spec '%s'\n", proj->deps[i]);
+            return -1;
+        }
+
+        if (is_visiting(spec.name)) {
+            fprintf(stderr, "Error: circular dependency detected involving '%s'\n", spec.name);
+            return -1;
+        }
+        if (is_resolved(spec.name)) {
+            continue;
+        }
+
+        char pkg_path[MAX_BUF];
+        if (package_fetch(&spec, pkg_path, sizeof(pkg_path)) != 0) {
+            return -1;
+        }
+
+        if (visiting_count < MAX_DEPS) {
+            strncpy(visiting[visiting_count++], spec.name, 127);
+        }
+
+        char sub_toml[MAX_BUF];
+        snprintf(sub_toml, sizeof(sub_toml), "%s/tuk.toml", pkg_path);
+        if (file_exists(sub_toml)) {
+            Project sub;
+            if (parse_tuk_toml(sub_toml, &sub) != 0) return -1;
+            if (resolve_deps(&sub) != 0) return -1;
+        }
+
+        visiting_count--;
+
+        if (resolved_count < MAX_DEPS) {
+            ResolvedDep *r = &resolved_deps[resolved_count++];
+            memset(r, 0, sizeof(*r));
+            strncpy(r->name, spec.name, sizeof(r->name) - 1);
+            strncpy(r->path, pkg_path, sizeof(r->path) - 1);
+            package_get_commit(pkg_path, r->commit, sizeof(r->commit));
+        }
+    }
+    return 0;
+}
+
+static void write_lock(void) {
+    if (resolved_count == 0) return;
+    FILE *f = fopen("tuk.lock", "w");
+    if (!f) return;
+
+    for (int i = 0; i < resolved_count; i++) {
+        fprintf(f, "[packages.%s]\n", resolved_deps[i].name);
+        fprintf(f, "path = \"%s\"\n", resolved_deps[i].path);
+        if (resolved_deps[i].commit[0]) {
+            fprintf(f, "commit = \"%s\"\n", resolved_deps[i].commit);
+        }
+        fprintf(f, "\n");
+    }
+    fclose(f);
+}
+
 static int generate_cmake(const Project *proj) {
     char root[MAX_BUF];
     if (!real_path(".", root)) return -1;
@@ -163,10 +304,19 @@ static int generate_cmake(const Project *proj) {
     }
 
     fprintf(f, "cmake_minimum_required(VERSION 3.16)\n");
-    fprintf(f, "project(%s LANGUAGES CXX)\n", proj->name);
     fprintf(f, "project(%s LANGUAGES C CXX)\n", proj->name);
     fprintf(f, "set(CMAKE_CXX_STANDARD %d)\n", proj->cpp);
     fprintf(f, "set(CMAKE_CXX_STANDARD_REQUIRED ON)\n\n");
+
+    for (int i = 0; i < resolved_count; i++) {
+        char cmake_path[MAX_BUF];
+        snprintf(cmake_path, sizeof(cmake_path), "%s/CMakeLists.txt", resolved_deps[i].path);
+        if (file_exists(cmake_path)) {
+            fprintf(f, "add_subdirectory(\"%s\" \"${CMAKE_BINARY_DIR}/deps/%s\")\n",
+                resolved_deps[i].path, resolved_deps[i].name);
+        }
+    }
+    if (resolved_count > 0) fprintf(f, "\n");
 
     for (int i = 0; i < proj->target_count; i++) {
         const Target *t = &proj->targets[i];
@@ -192,6 +342,16 @@ static int generate_cmake(const Project *proj) {
             }
             fprintf(f, ")\n");
         }
+
+        if (!is_lib && resolved_count > 0) {
+            fprintf(f, "target_link_libraries(%s PRIVATE", t->name);
+            for (int j = 0; j < resolved_count; j++) {
+                fprintf(f, " %s", resolved_deps[j].name);
+            }
+            fprintf(f, ")\n");
+        }
+
+
         fprintf(f, "\n");
     }
 
@@ -255,7 +415,8 @@ static int cmd_init(int argc, char **argv) {
             "name = \"%s\"\n"
             "version = \"0.1.0\"\n"
             "cpp = 20\n"
-            "default_target = \"%s\"\n\n"
+            "default_target = \"%s\"\n"
+            "dependencies = []\n\n"
             "[project.targets.%s]\n"
             "type = \"bin\"\n"
             "entry = \"src/main.cpp\"\n",
@@ -268,7 +429,47 @@ static int cmd_init(int argc, char **argv) {
     return 0;
 }
 
+static int cmd_add(int argc, char **argv) {
+    if (argc < 1) {
+        fprintf(stderr, "Usage: tuk-build add <name@git+url[#tag]>\n");
+        return 1;
+    }
+
+    PackageSpec spec;
+    if (parse_dep_spec(argv[0], &spec) != 0) {
+        fprintf(stderr, "Error: expected format name@git+url[#tag]\n");
+        return 1;
+    }
+
+    char pkg_path[MAX_BUF];
+    if (package_fetch(&spec, pkg_path, sizeof(pkg_path)) != 0) {
+        return 1;
+    }
+
+    Project proj;
+    if (parse_tuk_toml("tuk.toml", &proj) != 0) return 1;
+    if (resolve_deps(&proj) != 0) return 1;
+
+    if (!is_resolved(spec.name) && resolved_count < MAX_DEPS) {
+        ResolvedDep *r = &resolved_deps[resolved_count++];
+        memset(r, 0, sizeof(*r));
+        strncpy(r->name, spec.name, sizeof(r->name) - 1);
+        strncpy(r->path, pkg_path, sizeof(r->path) - 1);
+        package_get_commit(pkg_path, r->commit, sizeof(r->commit));
+    }
+    write_lock();
+
+    printf("Fetched %s -> %s\n", spec.name, pkg_path);
+    printf("Add \"%s\" to [project].dependencies in tuk.toml\n", argv[0]);
+    return 0;
+}
+
 static int do_build(const Project *proj, const Target *t, int release) {
+    resolved_count = 0;
+    visiting_count = 0;
+    if (resolve_deps(proj) != 0) return 1;
+    write_lock();
+
     if (generate_cmake(proj) != 0) return 1;
 
     char cmd[MAX_BUF];
@@ -338,13 +539,15 @@ static int cmd_build_or_run(int argc, char **argv, int run_after) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        printf("Usage: tuk-build <init|build|run> [args...]\n");
+        printf("Usage: tuk-build <init|add|build|run> [args...]\n");
         return 1;
     }
 
     const char *cmd = argv[1];
     if (strcmp(cmd, "init") == 0) {
         return cmd_init(argc - 2, argv + 2);
+    } else if (strcmp(cmd, "add") == 0) {
+        return cmd_add(argc - 2, argv + 2);
     } else if (strcmp(cmd, "build") == 0) {
         return cmd_build_or_run(argc - 2, argv + 2, 0);
     } else if (strcmp(cmd, "run") == 0) {

@@ -1,0 +1,4 @@
+[packages.glfw]
+path = "/home/sinokadev/.cache/tuk/sources/glfw@3.4"
+commit = "7b6aead9fb88b3623e3b3725ebb42670cbe4c579"
+

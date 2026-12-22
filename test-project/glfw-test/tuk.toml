@@ -1,0 +1,12 @@
+[project]
+name = "glfw-test"
+version = "0.1.0"
+cpp = 20
+default_target = "glfw-test"
+dependencies = [
+    "glfw@git+https://github.com/glfw/glfw.git#3.4",
+]
+
+[project.targets.glfw-test]
+type = "bin"
+entry = "src/main.cpp"
