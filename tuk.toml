@@ -6,4 +6,8 @@ default_target = "tuk"
 
 [project.targets.tuk]
 type = "bin"
-entry = "src/main.cpp"
+entry = "src/tuk.c"
+
+[project.targets.tuk-build]
+type = "bin"
+entry = "src/main.c"

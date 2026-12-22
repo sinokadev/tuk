@@ -164,6 +164,7 @@ static int generate_cmake(const Project *proj) {
 
     fprintf(f, "cmake_minimum_required(VERSION 3.16)\n");
     fprintf(f, "project(%s LANGUAGES CXX)\n", proj->name);
+    fprintf(f, "project(%s LANGUAGES C CXX)\n", proj->name);
     fprintf(f, "set(CMAKE_CXX_STANDARD %d)\n", proj->cpp);
     fprintf(f, "set(CMAKE_CXX_STANDARD_REQUIRED ON)\n\n");
 
