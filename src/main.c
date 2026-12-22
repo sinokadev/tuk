@@ -394,7 +394,7 @@ static int cmd_init(int argc, char **argv) {
     mkdir_p(path);
 
     snprintf(path, sizeof(path), "%s/src/main.cpp", dir);
-    FILE *main_f = fopen(path, "w");
+    FILE *main_f = fopen(path, "wx");
     if (main_f) {
         fprintf(main_f,
             "#include <iostream>\n\n"
@@ -408,7 +408,7 @@ static int cmd_init(int argc, char **argv) {
     }
 
     snprintf(path, sizeof(path), "%s/tuk.toml", dir);
-    FILE *toml_f = fopen(path, "w");
+    FILE *toml_f = fopen(path, "wx");
     if (toml_f) {
         fprintf(toml_f,
             "[project]\n"
@@ -423,6 +423,16 @@ static int cmd_init(int argc, char **argv) {
             name, name, name
         );
         fclose(toml_f);
+    }
+
+    snprintf(path, sizeof(path), "%s/.gitignore", dir);
+    FILE *gitignore_f = fopen(path, "wx");
+    if (gitignore_f) {
+        fprintf(gitignore_f,
+            "# auto generated from tuk\n"
+            ".tuk/\n"
+        );
+        fclose(gitignore_f);
     }
 
     printf("Initialized project '%s'\n", name);
